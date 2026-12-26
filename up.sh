@@ -84,7 +84,7 @@ git_ssh=${git_ssh:-ssh://git@$registry/}
 # The image is pinned by digest, so a replaced :latest never reaches the host
 # (security review omp-rx74.5). devbox/renovate.js opens a PR for each new
 # build; DEVBOX_IMAGE overrides the pin for a local test image.
-img=${DEVBOX_IMAGE:-$registry/romanlabs/devbox:latest@sha256:13b4e5e3f4ef9934a1f69718642644094e05fa717d40f5cf50b53072af77a4de}
+img=${DEVBOX_IMAGE:-$registry/romanlabs/devbox:latest@sha256:7153ee76cff231888c51d3ae4677e95eab620f6385db370c075cb954f3e1240d}
 case $img in *@sha256:*) ;; *) die "image must be pinned by digest (@sha256:...): $img" ;; esac
 
 # 3. The image. A failed pull with no local copy means no registry login yet:
