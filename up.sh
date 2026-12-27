@@ -393,9 +393,17 @@ folders: {{index .Config.Labels "devbox.folders"}}' </dev/null ;;
     case $r in '' | '<no value>' | unknown) r=unknown ;; esac
     echo "devbox source: $r"
     # -x dirs: a directory mode difference (MM .omp/agent) is benign and would fail every run.
-    d=$(chezmoi status -x dirs </dev/null) || { echo "host: chezmoi status failed" >&2; exit 2; }
+    # chezmoi derives file modes from the umask, so a shell with another umask than the
+    # one that applied the files lists them all. Real drift shows under every umask.
+    d=$(umask 077; chezmoi status -x dirs </dev/null) || { echo "host: chezmoi status failed" >&2; exit 2; }
+    for m in 022 002; do
+      [ -n "$d" ] || break
+      s=$(umask "$m"; chezmoi status -x dirs </dev/null) || { echo "host: chezmoi status failed" >&2; exit 2; }
+      d=$(printf '%s\n' "$d" | grep -Fx -e "$s") || d=
+    done
     [ -z "$d" ] || { echo "host drift:"; echo "$d"; rc=1; }
-    d=$(podman exec devbox chezmoi status -x dirs </dev/null) || { echo "devbox: chezmoi status failed" >&2; exit 2; }
+    # devbox-start never runs the scripts: the image holds their tools. They always look pending.
+    d=$(podman exec devbox chezmoi status -x dirs,scripts </dev/null) || { echo "devbox: chezmoi status failed" >&2; exit 2; }
     [ -z "$d" ] || { echo "devbox drift:"; echo "$d"; rc=1; }
     [ "$rc" -ne 0 ] || echo "no drift"
     exit "$rc" ;;
