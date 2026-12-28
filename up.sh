@@ -157,16 +157,16 @@ for f in $folders; do
   case $f in /*) ;; *) die "shared folder must be an absolute path: $f" ;; esac
   case $f in *:*) die "shared folder path cannot hold a colon: $f" ;; esac
   case $f in */..|*/../*) die "shared folder path cannot hold '..': $f" ;; esac
-  case $f in /home/ubuntu|/etc/edad/allowed_signers) die "shared folder collides with a fixed devbox mount: $f" ;; esac
+  case $f in /home/ubuntu) die "shared folder collides with a fixed devbox mount: $f" ;; esac
   case ",$list," in *",$f,"*) continue ;; esac
   # Podman creates a missing mount source as root, so make it first.
   mkdir -p "$f" "$cfg"
   # A folder that holds or sits in the devbox config would let an agent replace the
-  # approver key or the edad state. Compare real paths.
+  # edad state or the record signer keys. Compare real paths.
   fr=$(cd "$f" && pwd -P) || die "cannot resolve $f"
   cr=$(cd "$cfg" && pwd -P) || die "cannot resolve $cfg"
-  case "${cr%/}/" in "${fr%/}"/*) die "shared folder $f holds the approver key in $cr" ;; esac
-  case "${fr%/}/" in "${cr%/}"/*) die "shared folder $f sits in the approver config $cr" ;; esac
+  case "${cr%/}/" in "${fr%/}"/*) die "shared folder $f holds the devbox config in $cr" ;; esac
+  case "${fr%/}/" in "${cr%/}"/*) die "shared folder $f sits in the devbox config $cr" ;; esac
   if [ -z "$workdir" ]; then workdir=$f; fi
   if [ -z "$(find "$f" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
     say "shared folder is empty on host: $f"
@@ -225,15 +225,6 @@ else
   set -- "$@" -e PI_BROWSER_RELAY=0
 fi
 
-# Approvals are signed on the host. Only the public key enters the devbox,
-# read-only, so an agent in the devbox cannot forge an approval.
-approvers=$HOME/.config/devbox/approvers
-if [ -f "$approvers" ]; then
-  set -- "$@" -v "$approvers:/etc/edad/allowed_signers:ro"
-else
-  say "no approver key at $approvers: edad refuses every approval until you add one"
-fi
-
 # 6. Start. The devbox-home volume keeps logins, history and settings across
 # updates; the image re-links its tools and re-applies its dotfiles on start.
 say "Replacing the devbox container. Podman may take several minutes without output."
@@ -287,7 +278,7 @@ if [ "$chrome" = yes ]; then
   [ -z "${c:-}" ] || podman rm -f "$c" </dev/null >/dev/null 2>&1 || true
 fi
 
-# 8. The devbox command: after this run, `devbox` alone opens herdr.
+# 8. The devbox command: after this run, `devbox` alone opens herdr in the agent devbox.
 bin=$HOME/.local/bin
 mkdir -p "$bin"
 # Write a new file and rename it over the old one: a running wrapper reads its file
@@ -301,15 +292,17 @@ export MSYS_NO_PATHCONV=1
 usage() {
   cat <<'HELP'
 usage: devbox [command]
-  (none)  open herdr in the shared folder, and start the devbox when it is stopped
+  (none)  open herdr in the isolated agent devbox, with the romanlabs repositories
+  agent   the same (agent setup asks for its keys again)
+  shell   open zsh in the isolated agent devbox
+  admin   open zsh in your personal devbox, with your keys and folders
   help    show this help (also -h, --help)
+The commands below act on your personal devbox:
   update  install the newest devbox image, keeping your folders and logins
   add-dir share more host folders at the same paths (recreates the devbox, keeps its image)
   setup   run setup again (--reconfigure changes the answers; collie pairs a phone)
   status  show if the devbox runs, its image and its shared folders
   doctor  list config drift on the host and in the devbox (read-only, exit 1 on drift)
-  shell   open zsh in the shared folder
-  agent   open herdr in a separate devbox without your logins or folders (agent setup asks for its keys again)
   edad    run edad outside the devbox, from the image code, with host-owned state
 HELP
 }
@@ -344,17 +337,13 @@ agent_up() {
       return
     fi
   fi
-  set --
-  if [ -f "$HOME/.config/devbox/approvers" ]; then
-    set -- -v "$HOME/.config/devbox/approvers:/etc/edad/allowed_signers:ro"
-  fi
   podman run -d --replace --pull=never --name devbox-agent --hostname devbox-agent \
     --init --restart unless-stopped \
     --userns keep-id:uid=1000,gid=1000 --user 1000:1000 \
     --cap-drop all --security-opt no-new-privileges --network pasta \
     -e DEVBOX_RUNTIME=podman -e PI_BROWSER_RELAY=0 \
     -e TERM=xterm-256color -e COLORTERM=truecolor \
-    -v devbox-agent-home:/home/ubuntu "$@" \
+    -v devbox-agent-home:/home/ubuntu \
     "$DEVBOX_IMG" sleep infinity </dev/null >/dev/null
 }
 # ask PROMPT: read one line from the terminal into $answer.
@@ -400,6 +389,50 @@ agent_setup() {
       tea logins add --name gitea --git-credentials' sh "https://$server" "${server#*.}" </dev/null ||
     { echo "devbox: the Gitea login failed. Run again: devbox agent setup" >&2; exit 1; }
 }
+# Runs inside devbox-agent. $1 is the only URL prefix that may be cloned from.
+# Clone the missing romanlabs repositories. An existing folder only gets a fetch.
+sync_script() {
+  cat <<'SYNC'
+set -u
+state=$HOME/.local/state/devbox
+mkdir -p "$state" "$HOME/git/romanlabs" || exit 1
+exec >>"$state/repos.log" 2>&1
+exec 9>"$state/repos.lock"
+flock -n 9 || exit 0
+[ ! -f "$HOME/.config/devbox/env" ] || . "$HOME/.config/devbox/env"
+export GIT_TERMINAL_PROMPT=0
+say() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*"; }
+tab=$(printf '\t')
+tmp=$state/clone
+page=1
+while :; do
+  # tea api exits 0 on an HTTP error, so check the reply itself.
+  json=$(tea api --login gitea "repos/search?limit=50&page=$page") &&
+    count=$(printf %s "$json" | jq -e 'if .ok == true then .data | length else false end') ||
+    { say "cannot list repositories: ${json-}"; exit 1; }
+  [ "$count" -gt 0 ] || break
+  printf %s "$json" |
+    jq -r '.data[] | select(.fork == false and (.full_name | startswith("romanlabs/")))
+      | [.full_name[10:], .clone_url] | @tsv' |
+    while IFS=$tab read -r name url; do
+      case $name in
+        '' | . | -* | *..* | *[!A-Za-z0-9._-]*) say "skipped unsafe name: $name"; continue ;;
+      esac
+      dir=$HOME/git/romanlabs/$name
+      if [ -e "$dir" ] || [ -L "$dir" ]; then
+        [ ! -e "$dir/.git" ] || git -C "$dir" fetch -q --all </dev/null || say "fetch failed: $name"
+        continue
+      fi
+      case $url in "$1"*) ;; *) say "skipped $name: clone URL is not on $1"; continue ;; esac
+      # Clone beside the target, then rename: a partial clone never looks done.
+      rm -rf "$tmp"
+      git clone -q -o gitea -- "$url" "$tmp" </dev/null && mv -T "$tmp" "$dir" ||
+        say "clone failed: $name"
+    done
+  page=$((page + 1))
+done
+SYNC
+}
 # The first shared folder, from the label that up.sh sets.
 folder() {
   f=$(podman inspect devbox --format '{{index .Config.Labels "devbox.folders"}}' </dev/null) || f=
@@ -408,7 +441,33 @@ folder() {
   printf '%s' "${f:-/home/ubuntu/git}"
 }
 case ${1-} in
-  '') up; exec podman exec -it -w "$(folder)" devbox herdr ;;
+  '' | agent)
+    case $#:${2-} in
+      0: | 1: | 2:setup) ;;
+      *) echo "usage: devbox agent [setup]" >&2; exit 2 ;;
+    esac
+    agent_up
+    if ! ( : </dev/tty ) 2>/dev/null; then
+      echo "devbox: the agent devbox runs. In a terminal, run: devbox agent setup" >&2
+      exit 0
+    fi
+    if [ "${2-}" = setup ] ||
+      ! podman exec devbox-agent test -f /home/ubuntu/.config/devbox/env </dev/null; then
+      agent_setup
+    fi
+    # Panes start in ~/git, and Herdr shows the EDAD notification only with toasts on.
+    podman exec devbox-agent sh -c 'mkdir -p /home/ubuntu/git || exit 1
+      d=/home/ubuntu/.config/herdr
+      [ -e "$d/config.toml" ] || { mkdir -p "$d"; printf "[terminal]\nnew_cwd = \"/home/ubuntu/git\"\n" >"$d/config.toml"; }
+      grep -Eq "^\[ *ui *\. *toast *\]" "$d/config.toml" ||
+        printf "\n[ui.toast]\ndelivery = \"herdr\"\n" >>"$d/config.toml"' </dev/null
+    podman exec -d devbox-agent sh -c "$(sync_script)" sync "https://${DEVBOX_IMG%%/*}/" </dev/null >/dev/null ||
+      echo "devbox: the repository sync did not start" >&2
+    exec podman exec -it -w /home/ubuntu/git devbox-agent herdr ;;
+  admin)
+    up
+    printf '\033[1;97;41m ADMIN: your keys and folders \033[0m\n' >&2
+    exec podman exec -it -w "$(folder)" devbox zsh ;;
   help | -h | --help) usage ;;
   update | add-dir)
     if [ "$1" = add-dir ]; then
@@ -452,7 +511,7 @@ folders: {{index .Config.Labels "devbox.folders"}}' </dev/null ;;
     podman container exists devbox </dev/null ||
       { echo "devbox: no devbox container, cannot compare" >&2; exit 2; }
     [ "$(podman inspect devbox --format '{{.State.Running}}' </dev/null)" = true ] ||
-      { echo "devbox: stopped, run 'devbox' first, cannot compare" >&2; exit 2; }
+      { echo "devbox: stopped, run 'devbox admin' first, cannot compare" >&2; exit 2; }
     rc=0
     command -v chezmoi >/dev/null 2>&1 ||
       { echo "host: chezmoi not installed, cannot compare" >&2; exit 2; }
@@ -475,22 +534,10 @@ folders: {{index .Config.Labels "devbox.folders"}}' </dev/null ;;
     [ -z "$d" ] || { echo "devbox drift:"; echo "$d"; rc=1; }
     [ "$rc" -ne 0 ] || echo "no drift"
     exit "$rc" ;;
-  shell) up; exec podman exec -it -w "$(folder)" devbox zsh ;;
-  agent)
-    case $#:${2-} in
-      1: | 2:setup) ;;
-      *) echo "usage: devbox agent [setup]" >&2; exit 2 ;;
-    esac
+  shell)
     agent_up
-    if ! ( : </dev/tty ) 2>/dev/null; then
-      echo "devbox: the agent devbox runs. In a terminal, run: devbox agent setup" >&2
-      exit 0
-    fi
-    if [ "${2-}" = setup ] ||
-      ! podman exec devbox-agent test -f /home/ubuntu/.config/devbox/env </dev/null; then
-      agent_setup
-    fi
-    exec podman exec -it devbox-agent herdr ;;
+    podman exec devbox-agent mkdir -p /home/ubuntu/git </dev/null
+    exec podman exec -it -w /home/ubuntu/git devbox-agent zsh ;;
   edad)
     # A one-shot container from the image: no devbox-home volume, no network, so an
     # agent in the devbox cannot edit this code or write this state.
@@ -522,9 +569,6 @@ folders: {{index .Config.Labels "devbox.folders"}}' </dev/null ;;
       for d in $f; do set -- -v "$d:$d" "$@"; done
       IFS=$old
     fi
-    if [ -f "$HOME/.config/devbox/approvers" ]; then
-      set -- -v "$HOME/.config/devbox/approvers:/etc/edad/allowed_signers:ro" "$@"
-    fi
     if [ -f "$HOME/.config/devbox/record-signers" ]; then
       set -- -v "$HOME/.config/devbox/record-signers:/etc/edad/record_signers:ro" \
         --env EDAD_RECORD_SIGNERS=/etc/edad/record_signers "$@"
@@ -543,9 +587,9 @@ folders: {{index .Config.Labels "devbox.folders"}}' </dev/null ;;
         if [ "$rc" = 1 ] && [ "$result" = AWAITING_APPROVAL ]; then
           # The host deadline covers a stalled podman exec. Without timeout(1), skip the notice.
           if command -v timeout >/dev/null; then
-            timeout -k 1 8 podman exec devbox timeout 5 herdr notification show \
+            timeout -k 1 8 podman exec devbox-agent timeout 5 herdr notification show \
               "EDAD AWAITING_APPROVAL $task" \
-              --body 'Pipe the signed line into devbox edad add-approval DB. Use the delivery DB.' \
+              --body 'Pipe the approval line into devbox edad add-approval DB. Use the delivery DB.' \
               </dev/null >/dev/null 2>&1 || :
           fi
         fi
@@ -574,9 +618,9 @@ if ! podman exec devbox test -f /home/ubuntu/.config/devbox/setup-done </dev/nul
     say "finish setup in a terminal: podman exec -it devbox devbox-setup"
   fi
 fi
-# 10. Open herdr in this terminal, in the shared folder.
+# 10. Open the isolated agent devbox in this terminal, never herdr in `devbox`.
 if have_tty; then
-  say "Opening Herdr"
-  exec podman exec -it -w "$workdir" devbox herdr </dev/tty
+  say "Opening Herdr in the agent devbox"
+  exec "$bin/devbox" </dev/tty
 fi
 say "ready. Run: devbox"
