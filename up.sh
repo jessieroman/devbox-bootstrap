@@ -309,6 +309,7 @@ usage: devbox [command]
   status  show if the devbox runs, its image and its shared folders
   doctor  list config drift on the host and in the devbox (read-only, exit 1 on drift)
   shell   open zsh in the shared folder
+  agent   open herdr in a separate devbox without your logins or folders (agent setup asks for its keys again)
   edad    run edad outside the devbox, from the image code, with host-owned state
 HELP
 }
@@ -331,6 +332,73 @@ up() {
     { echo "devbox: no devbox container yet. Run: devbox update" >&2; exit 1; }
   [ "$(podman inspect devbox --format '{{.State.Running}}' </dev/null)" = true ] ||
     podman start devbox </dev/null >/dev/null
+}
+# Start the agent devbox: its own home volume, no host folder, no port, no owner login.
+agent_up() {
+  if podman container exists devbox-agent </dev/null; then
+    # Podman drops the tag from ImageName when the image is pinned, so compare digests.
+    have=$(podman inspect devbox-agent --format '{{.ImageName}}' </dev/null) || have=
+    if [ "${have##*@}" = "${DEVBOX_IMG##*@}" ]; then
+      [ "$(podman inspect devbox-agent --format '{{.State.Running}}' </dev/null)" = true ] ||
+        podman start devbox-agent </dev/null >/dev/null
+      return
+    fi
+  fi
+  set --
+  if [ -f "$HOME/.config/devbox/approvers" ]; then
+    set -- -v "$HOME/.config/devbox/approvers:/etc/edad/allowed_signers:ro"
+  fi
+  podman run -d --replace --pull=never --name devbox-agent --hostname devbox-agent \
+    --init --restart unless-stopped \
+    --userns keep-id:uid=1000,gid=1000 --user 1000:1000 \
+    --cap-drop all --security-opt no-new-privileges --network pasta \
+    -e DEVBOX_RUNTIME=podman -e PI_BROWSER_RELAY=0 \
+    -e TERM=xterm-256color -e COLORTERM=truecolor \
+    -v devbox-agent-home:/home/ubuntu "$@" \
+    "$DEVBOX_IMG" sleep infinity </dev/null >/dev/null
+}
+# ask PROMPT: read one line from the terminal into $answer.
+ask() {
+  printf 'devbox agent: %s: ' "$1" >&2
+  IFS= read -r answer </dev/tty || { echo "devbox: setup cancelled" >&2; exit 1; }
+}
+# Print one export line that a shell reads back literally.
+export_line() { printf "export %s='%s'\n" "$1" "$(printf '%s' "$2" | sed "s/'/'\\\\''/g")"; }
+# Ask for the agent's own keys. They travel on stdin, never in a command line.
+agent_setup() {
+  ask 'LITELLM_BASE_URL (ends in /v1)'
+  url=$answer
+  tty_state=$(stty -g </dev/tty)
+  trap 'stty "$tty_state" </dev/tty' EXIT
+  trap 'exit 130' INT TERM HUP
+  stty -echo </dev/tty
+  ask 'LITELLM_API_KEY (hidden)'
+  key=$answer
+  echo >&2
+  ask 'GITEA_TOKEN of agent-bot (hidden, blank to skip)'
+  token=$answer
+  echo >&2
+  stty "$tty_state" </dev/tty
+  trap - EXIT INT TERM HUP
+  [ -n "$url" ] && [ -n "$key" ] ||
+    { echo "devbox: LITELLM_BASE_URL and LITELLM_API_KEY cannot be blank" >&2; exit 1; }
+  {
+    export_line LITELLM_BASE_URL "$url"
+    export_line LITELLM_API_KEY "$key"
+    export_line GITEA_TOKEN "$token"
+  } | podman exec -i devbox-agent sh -c 'umask 077; d=/home/ubuntu/.config/devbox
+    mkdir -p "$d" && cat >"$d/env.new" && mv -f "$d/env.new" "$d/env"' ||
+    { echo "devbox: could not save the agent keys" >&2; exit 1; }
+  # tea reads the token from its environment, never from a command line.
+  # This file is public, so the server and the mail domain come from the image name.
+  server=${DEVBOX_IMG%%/*}
+  podman exec devbox-agent sh -c '. /home/ubuntu/.config/devbox/env
+    git config --global user.name agent-bot &&
+      git config --global user.email "agent-bot@$2" || exit 1
+    tea logins delete gitea >/dev/null 2>&1
+    [ -z "$GITEA_TOKEN" ] || GITEA_SERVER_URL=$1 GITEA_SERVER_TOKEN=$GITEA_TOKEN \
+      tea logins add --name gitea --git-credentials' sh "https://$server" "${server#*.}" </dev/null ||
+    { echo "devbox: the Gitea login failed. Run again: devbox agent setup" >&2; exit 1; }
 }
 # The first shared folder, from the label that up.sh sets.
 folder() {
@@ -408,6 +476,21 @@ folders: {{index .Config.Labels "devbox.folders"}}' </dev/null ;;
     [ "$rc" -ne 0 ] || echo "no drift"
     exit "$rc" ;;
   shell) up; exec podman exec -it -w "$(folder)" devbox zsh ;;
+  agent)
+    case $#:${2-} in
+      1: | 2:setup) ;;
+      *) echo "usage: devbox agent [setup]" >&2; exit 2 ;;
+    esac
+    agent_up
+    if ! ( : </dev/tty ) 2>/dev/null; then
+      echo "devbox: the agent devbox runs. In a terminal, run: devbox agent setup" >&2
+      exit 0
+    fi
+    if [ "${2-}" = setup ] ||
+      ! podman exec devbox-agent test -f /home/ubuntu/.config/devbox/env </dev/null; then
+      agent_setup
+    fi
+    exec podman exec -it devbox-agent herdr ;;
   edad)
     # A one-shot container from the image: no devbox-home volume, no network, so an
     # agent in the devbox cannot edit this code or write this state.
