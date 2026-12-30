@@ -292,7 +292,7 @@ export MSYS_NO_PATHCONV=1
 usage() {
   cat <<'HELP'
 usage: devbox [command]
-  (none)  open herdr in the isolated agent devbox, with the romanlabs repositories
+  (none)  open herdr in the isolated agent devbox, with its repositories
   agent   the same (agent setup asks for its keys again)
   shell   open zsh in the isolated agent devbox
   admin   open zsh in your personal devbox, with your keys and folders
@@ -390,12 +390,12 @@ agent_setup() {
     { echo "devbox: the Gitea login failed. Run again: devbox agent setup" >&2; exit 1; }
 }
 # Runs inside devbox-agent. $1 is the only URL prefix that may be cloned from.
-# Clone the missing romanlabs repositories. An existing folder only gets a fetch.
+# Clone each missing repository that the bot can read. An existing folder only gets a fetch.
 sync_script() {
   cat <<'SYNC'
 set -u
 state=$HOME/.local/state/devbox
-mkdir -p "$state" "$HOME/git/romanlabs" || exit 1
+mkdir -p "$state" "$HOME/git" || exit 1
 exec >>"$state/repos.log" 2>&1
 exec 9>"$state/repos.lock"
 flock -n 9 || exit 0
@@ -412,13 +412,17 @@ while :; do
     { say "cannot list repositories: ${json-}"; exit 1; }
   [ "$count" -gt 0 ] || break
   printf %s "$json" |
-    jq -r '.data[] | select(.fork == false and (.full_name | startswith("romanlabs/")))
-      | [.full_name[10:], .clone_url] | @tsv' |
+    jq -r '.data[] | select(.fork == false and .permissions.pull == true)
+      | [.full_name, .clone_url] | @tsv' |
     while IFS=$tab read -r name url; do
+      # name is owner/repo: exactly one slash, and no part may climb or look like a flag.
       case $name in
-        '' | . | -* | *..* | *[!A-Za-z0-9._-]*) say "skipped unsafe name: $name"; continue ;;
+        */*/* | .* | -* | */.* | */-* | *..* | *[!A-Za-z0-9._/-]*)
+          say "skipped unsafe name: $name"; continue ;;
+        ?*/?*) ;;
+        *) say "skipped unsafe name: $name"; continue ;;
       esac
-      dir=$HOME/git/romanlabs/$name
+      dir=$HOME/git/$name
       if [ -e "$dir" ] || [ -L "$dir" ]; then
         [ ! -e "$dir/.git" ] || git -C "$dir" fetch -q --all </dev/null || say "fetch failed: $name"
         continue
@@ -426,7 +430,8 @@ while :; do
       case $url in "$1"*) ;; *) say "skipped $name: clone URL is not on $1"; continue ;; esac
       # Clone beside the target, then rename: a partial clone never looks done.
       rm -rf "$tmp"
-      git clone -q -o gitea -- "$url" "$tmp" </dev/null && mv -T "$tmp" "$dir" ||
+      mkdir -p "${dir%/*}" &&
+        git clone -q -o gitea -- "$url" "$tmp" </dev/null && mv -T "$tmp" "$dir" ||
         say "clone failed: $name"
     done
   page=$((page + 1))
